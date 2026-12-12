@@ -7,9 +7,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.borgorninja.ariadroid.MainActivity
 import com.borgorninja.ariadroid.aria2.Aria2Engine
@@ -50,6 +52,45 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+private class SpeedTracker {
+    private data class Sample(
+        val startNs: Long,
+        val lastNs: Long,
+        val lastBytes: Long,
+        val bps: Long,
+    )
+
+    private val samples = ConcurrentHashMap<String, Sample>()
+
+    fun update(id: String, doneBytes: Long): Long {
+        val now = System.nanoTime()
+        val prev = samples[id]
+        if (prev == null) {
+            samples[id] = Sample(now, now, doneBytes, 0L)
+            return 0L
+        }
+        val dtSec = (now - prev.lastNs) / 1_000_000_000.0
+        if (dtSec >= 0.25) {
+            val delta = (doneBytes - prev.lastBytes).coerceAtLeast(0L)
+            val instant = (delta / dtSec).toLong()
+            val bps = if (prev.bps == 0L) instant else ((0.6 * instant) + (0.4 * prev.bps)).toLong()
+            samples[id] = Sample(prev.startNs, now, doneBytes, bps)
+            return bps
+        }
+        if (prev.bps == 0L && doneBytes > 0L) {
+            val totalSec = (now - prev.startNs) / 1_000_000_000.0
+            if (totalSec >= 0.05) {
+                return (doneBytes / totalSec).toLong()
+            }
+        }
+        return prev.bps
+    }
+
+    fun clear(id: String) {
+        samples.remove(id)
+    }
+}
+
 class AriaDroidCoordinator(private val context: Context) {
     private val prefs = context.getSharedPreferences("ariadroid_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,13 +127,23 @@ class AriaDroidCoordinator(private val context: Context) {
         onUploadComplete = { file, _, size ->
             _statusText.value = "Received upload: ${file.name} ($size bytes)"
         },
+        onServeProgress = ::handleServeProgress,
+        onIncomingUploadProgress = ::handleIncomingUploadProgress,
     )
     private val chunkUploader = ChunkUploader(parallelChunks = settings.normalizedChunks())
+    private val speedTracker = SpeedTracker()
 
     private val pushUploads = ConcurrentHashMap<String, TransferItem>()
+    private val offerSends = ConcurrentHashMap<String, TransferItem>()
+    private val incomingUploads = ConcurrentHashMap<String, TransferItem>()
     private val _pushFlow = MutableStateFlow<List<TransferItem>>(emptyList())
+    private val _offerFlow = MutableStateFlow<List<TransferItem>>(emptyList())
+    private val _incomingFlow = MutableStateFlow<List<TransferItem>>(emptyList())
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
+
+    private val _activeTransferCount = MutableStateFlow(0)
+    val activeTransferCount: StateFlow<Int> = _activeTransferCount.asStateFlow()
 
     val peers: StateFlow<List<DiscoveredPeer>> = discoveryManager.peers
 
@@ -114,8 +165,14 @@ class AriaDroidCoordinator(private val context: Context) {
             _statusText.value = "HTTP :$port | UDP :${settings.discoveryPort} | $engineLabel"
         }
         scope.launch {
-            combine(aria2Engine.tasks, _pushFlow) { aria, push -> aria + push }
-                .collect { _transfers.value = it }
+            combine(aria2Engine.tasks, _offerFlow, _pushFlow, _incomingFlow) { aria, offers, push, incoming ->
+                aria + offers + push + incoming
+            }.collect { list ->
+                _transfers.value = list
+                _activeTransferCount.value = list.count {
+                    it.state == TransferState.ACTIVE || it.state == TransferState.WAITING
+                }
+            }
         }
         pollJob = scope.launch {
             while (isActive) {
@@ -203,13 +260,129 @@ class AriaDroidCoordinator(private val context: Context) {
     }
 
     fun removeTransfer(id: String) {
+        if (pushUploads.remove(id) != null) {
+            speedTracker.clear(id)
+            _pushFlow.value = pushUploads.values.toList()
+            return
+        }
+        if (offerSends.remove(id) != null) {
+            speedTracker.clear(id)
+            _offerFlow.value = offerSends.values.toList()
+            return
+        }
+        if (incomingUploads.remove(id) != null) {
+            speedTracker.clear(id)
+            _incomingFlow.value = incomingUploads.values.toList()
+            return
+        }
         scope.launch { runCatching { aria2Engine.remove(id) } }
+    }
+
+    fun clearCompleted() {
+        fun prune(map: ConcurrentHashMap<String, TransferItem>, flow: MutableStateFlow<List<TransferItem>>) {
+            val doneIds = map.entries
+                .filter { it.value.state == TransferState.COMPLETE || it.value.state == TransferState.ERROR }
+                .map { it.key }
+            doneIds.forEach {
+                map.remove(it)
+                speedTracker.clear(it)
+            }
+            if (doneIds.isNotEmpty()) {
+                flow.value = map.values.toList()
+            }
+        }
+        prune(pushUploads, _pushFlow)
+        prune(offerSends, _offerFlow)
+        prune(incomingUploads, _incomingFlow)
+        scope.launch { runCatching { aria2Engine.clearCompleted() } }
+    }
+
+    private fun handleServeProgress(
+        transferId: String,
+        fileIndex: Int,
+        name: String,
+        sentBytes: Long,
+        totalBytes: Long,
+        activeConns: Int,
+        done: Boolean,
+    ) {
+        val rowId = "send_${transferId}_$fileIndex"
+        val speed = if (done) {
+            speedTracker.clear(rowId)
+            0L
+        } else {
+            speedTracker.update(rowId, sentBytes)
+        }
+        val state = if (done) TransferState.COMPLETE else if (sentBytes > 0L || activeConns > 0) TransferState.ACTIVE else TransferState.WAITING
+        val label = when {
+            done -> "COMPLETE"
+            sentBytes > 0L || activeConns > 0 -> "SENDING"
+            else -> "WAITING"
+        }
+        offerSends[rowId] = TransferItem(
+            id = rowId,
+            name = name,
+            kind = TransferKind.OFFER_SEND,
+            state = state,
+            totalBytes = totalBytes,
+            completedBytes = sentBytes,
+            speedBytesPerSec = speed,
+            connections = activeConns,
+            statusLabel = label,
+        )
+        _offerFlow.value = offerSends.values.toList()
+    }
+
+    private fun handleIncomingUploadProgress(
+        uploadId: String,
+        filename: String,
+        receivedBytes: Long,
+        totalBytes: Long,
+        done: Boolean,
+    ) {
+        val rowId = "in_$uploadId"
+        val speed = if (done) {
+            speedTracker.clear(rowId)
+            0L
+        } else {
+            speedTracker.update(rowId, receivedBytes)
+        }
+        incomingUploads[rowId] = TransferItem(
+            id = rowId,
+            name = filename,
+            kind = TransferKind.INCOMING_PUSH,
+            state = if (done) TransferState.COMPLETE else TransferState.ACTIVE,
+            totalBytes = totalBytes,
+            completedBytes = receivedBytes,
+            speedBytesPerSec = speed,
+            connections = if (done) 0 else 1,
+            statusLabel = if (done) "COMPLETE" else "RECEIVING",
+        )
+        _incomingFlow.value = incomingUploads.values.toList()
     }
 
     fun sendOfferToPeer(peer: DiscoveredPeer, sources: List<StagedSource>) {
         scope.launch {
+            val transferId = UUID.randomUUID().toString().replace("-", "").take(16)
+            val rowIds = sources.mapIndexed { idx, src ->
+                val rowId = "send_${transferId}_$idx"
+                offerSends[rowId] = TransferItem(
+                    id = rowId,
+                    name = src.name,
+                    kind = TransferKind.OFFER_SEND,
+                    state = TransferState.WAITING,
+                    totalBytes = src.size,
+                    completedBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    connections = 0,
+                    statusLabel = "HASHING",
+                )
+                rowId
+            }
+            _offerFlow.value = offerSends.values.toList()
+
             runCatching {
-                val staged = localServer.stageSources(sources)
+                val staged = localServer.stageSources(sources, transferId = transferId)
                 val lanIp = LanDiscoveryManager.getLocalLanIp()
                 val filesArr = JSONArray()
                 staged.sources.forEachIndexed { idx, src ->
@@ -220,7 +393,13 @@ class AriaDroidCoordinator(private val context: Context) {
                             .put("size", src.size)
                             .put("sha256", src.sha256)
                     )
+                    val rowId = "send_${transferId}_$idx"
+                    offerSends[rowId]?.let { cur ->
+                        offerSends[rowId] = cur.copy(state = TransferState.WAITING, statusLabel = "WAITING")
+                    }
                 }
+                _offerFlow.value = offerSends.values.toList()
+
                 val manifest = JSONObject()
                     .put("transfer_id", staged.transferId)
                     .put("sender_id", settings.deviceId)
@@ -243,6 +422,18 @@ class AriaDroidCoordinator(private val context: Context) {
                 }
                 _statusText.value = "Sent offer for ${sources.size} file(s) to ${peer.name}"
             }.onFailure { exc ->
+                rowIds.forEach { rowId ->
+                    offerSends[rowId]?.let { cur ->
+                        offerSends[rowId] = cur.copy(
+                            state = TransferState.ERROR,
+                            speedBytesPerSec = 0L,
+                            connections = 0,
+                            errorMessage = exc.message ?: "offer error",
+                            statusLabel = "ERROR",
+                        )
+                    }
+                }
+                _offerFlow.value = offerSends.values.toList()
                 _statusText.value = "Offer failed: ${exc.message}"
             }
         }
@@ -262,31 +453,49 @@ class AriaDroidCoordinator(private val context: Context) {
                     id = taskId,
                     name = src.name,
                     kind = TransferKind.PUSH_UPLOAD,
-                    state = TransferState.ACTIVE,
+                    state = TransferState.WAITING,
                     totalBytes = src.size,
                     completedBytes = 0L,
                     speedBytesPerSec = 0L,
                     connections = chunks,
+                    statusLabel = "HASHING",
                 )
                 _pushFlow.value = pushUploads.values.toList()
                 runCatching {
                     chunkUploader.uploadSource(src, baseUrl, peer.token, chunks) { sent, total ->
-                        pushUploads[taskId] = pushUploads[taskId]!!.copy(
-                            completedBytes = sent,
-                            totalBytes = total,
-                        )
+                        val speed = speedTracker.update(taskId, sent)
+                        pushUploads[taskId]?.let { cur ->
+                            pushUploads[taskId] = cur.copy(
+                                state = TransferState.ACTIVE,
+                                completedBytes = sent,
+                                totalBytes = total,
+                                speedBytesPerSec = speed,
+                                statusLabel = "UPLOADING",
+                            )
+                        }
                         _pushFlow.value = pushUploads.values.toList()
                     }
-                    pushUploads[taskId] = pushUploads[taskId]!!.copy(
-                        state = TransferState.COMPLETE,
-                        completedBytes = src.size,
-                    )
+                    speedTracker.clear(taskId)
+                    pushUploads[taskId]?.let { cur ->
+                        pushUploads[taskId] = cur.copy(
+                            state = TransferState.COMPLETE,
+                            completedBytes = src.size,
+                            speedBytesPerSec = 0L,
+                            statusLabel = "COMPLETE",
+                        )
+                    }
                     _statusText.value = "Uploaded ${src.name} to ${peer.name}"
                 }.onFailure { exc ->
-                    pushUploads[taskId] = pushUploads[taskId]!!.copy(
-                        state = TransferState.ERROR,
-                        errorMessage = exc.message ?: "upload error",
-                    )
+                    speedTracker.clear(taskId)
+                    pushUploads[taskId]?.let { cur ->
+                        pushUploads[taskId] = cur.copy(
+                            state = TransferState.ERROR,
+                            speedBytesPerSec = 0L,
+                            connections = 0,
+                            errorMessage = exc.message ?: "upload error",
+                            statusLabel = "ERROR",
+                        )
+                    }
                     _statusText.value = "Push upload failed: ${exc.message}"
                 }
                 _pushFlow.value = pushUploads.values.toList()
@@ -365,9 +574,13 @@ class AriaDroidCoordinator(private val context: Context) {
 }
 
 class TransferForegroundService : Service() {
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        acquireLocks()
         ensureNotificationChannel()
         val openApp = PendingIntent.getActivity(
             this,
@@ -384,6 +597,45 @@ class TransferForegroundService : Service() {
             .build()
         startForeground(NOTIFICATION_ID, notification)
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wifiLock = null
+        wakeLock = null
+        super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        if (wifiLock == null) {
+            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiMgr?.createWifiLock(mode, "AriaDroid:TransferWifiLock")?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wifiLock?.isHeld == false) {
+            runCatching { wifiLock?.acquire() }
+        }
+        if (wakeLock == null) {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AriaDroid:TransferWakeLock")?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wakeLock?.isHeld == false) {
+            runCatching { wakeLock?.acquire() }
+        }
     }
 
     private fun ensureNotificationChannel() {

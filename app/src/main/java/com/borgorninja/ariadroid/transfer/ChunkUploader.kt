@@ -16,6 +16,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.json.JSONObject
+import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
@@ -71,7 +72,11 @@ class ChunkUploader(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val octetMedia = "application/octet-stream".toMediaType()
 
-    private fun streamingSliceBody(source: StagedSource, slice: ChunkSlice): RequestBody =
+    private fun streamingSliceBody(
+        source: StagedSource,
+        slice: ChunkSlice,
+        onBytes: (Int) -> Unit,
+    ): RequestBody =
         object : RequestBody() {
             override fun contentType(): MediaType = octetMedia
 
@@ -79,7 +84,23 @@ class ChunkUploader(
 
             override fun writeTo(sink: BufferedSink) {
                 if (slice.size > 0) {
-                    source.streamSlice(slice.offset, slice.size.toLong(), sink.outputStream())
+                    val rawOut = sink.outputStream()
+                    val countingOut = object : OutputStream() {
+                        override fun write(b: Int) {
+                            rawOut.write(b)
+                            onBytes(1)
+                        }
+
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            rawOut.write(b, off, len)
+                            if (len > 0) onBytes(len)
+                        }
+
+                        override fun flush() {
+                            rawOut.flush()
+                        }
+                    }
+                    source.streamSlice(slice.offset, slice.size.toLong(), countingOut)
                     sink.flush()
                 }
             }
@@ -119,18 +140,35 @@ class ChunkUploader(
 
         val sem = Semaphore(n)
         val sent = AtomicLong(0L)
+        val lastNotifyMs = AtomicLong(0L)
+
+        fun reportDelta(delta: Long, force: Boolean = false) {
+            val cur = sent.addAndGet(delta).coerceIn(0L, totalSize)
+            if (onProgress == null) return
+            val now = System.currentTimeMillis()
+            val prev = lastNotifyMs.get()
+            if (force || (cur >= totalSize) || (now - prev >= 150L && lastNotifyMs.compareAndSet(prev, now))) {
+                onProgress.invoke(cur, totalSize)
+            }
+        }
 
         plan.slices.map { slice ->
             async(Dispatchers.IO) {
                 sem.withPermit {
                     var lastErr: Exception? = null
                     for (attempt in 0 until maxRetries) {
+                        val attemptSent = AtomicLong(0L)
                         try {
                             val putReq = Request.Builder()
                                 .url("$base/api/v1/upload/$uploadId/chunk/${slice.index}")
                                 .addHeader("X-Aria-Token", token)
                                 .addHeader("X-Chunk-Offset", slice.offset.toString())
-                                .put(streamingSliceBody(source, slice))
+                                .put(
+                                    streamingSliceBody(source, slice) { written ->
+                                        attemptSent.addAndGet(written.toLong())
+                                        reportDelta(written.toLong())
+                                    }
+                                )
                                 .build()
                             client.newCall(putReq).execute().use { resp ->
                                 if (!resp.isSuccessful) {
@@ -141,18 +179,20 @@ class ChunkUploader(
                             break
                         } catch (exc: Exception) {
                             lastErr = exc
+                            val rollback = attemptSent.getAndSet(0L)
+                            if (rollback > 0L) {
+                                reportDelta(-rollback)
+                            }
                             if (attempt + 1 < maxRetries) {
                                 delay(200L * (1 shl attempt))
                             }
                         }
                     }
                     if (lastErr != null) throw lastErr
-
-                    val cur = sent.addAndGet(slice.size.toLong())
-                    onProgress?.invoke(cur, totalSize)
                 }
             }
         }.awaitAll()
+        reportDelta(0L, force = true)
 
         val completeReq = Request.Builder()
             .url("$base/api/v1/upload/$uploadId/complete")

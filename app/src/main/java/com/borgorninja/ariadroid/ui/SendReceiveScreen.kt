@@ -14,12 +14,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,15 +35,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.borgorninja.ariadroid.discovery.LanDiscoveryManager
 import com.borgorninja.ariadroid.model.DiscoveredPeer
+import com.borgorninja.ariadroid.model.TransferState
 import com.borgorninja.ariadroid.pairing.QrPairingManager
 import com.borgorninja.ariadroid.service.AriaDroidCoordinator
+import kotlin.math.roundToInt
 
 @Composable
-fun SendReceiveScreen(coordinator: AriaDroidCoordinator) {
+fun SendReceiveScreen(
+    coordinator: AriaDroidCoordinator,
+    onOpenTransfers: () -> Unit = {},
+) {
     val peers by coordinator.peers.collectAsState()
+    val transfers by coordinator.transfers.collectAsState()
+    val activeTransfers = remember(transfers) {
+        transfers.filter { it.state == TransferState.ACTIVE || it.state == TransferState.WAITING }
+    }
     var pendingPeer by remember { mutableStateOf<DiscoveredPeer?>(null) }
     var pendingPush by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
@@ -90,6 +103,89 @@ fun SendReceiveScreen(coordinator: AriaDroidCoordinator) {
                 }
                 OutlinedButton(onClick = { showQr = true }) {
                     Text("My QR")
+                }
+            }
+        }
+
+        if (activeTransfers.isNotEmpty()) {
+            Card(
+                onClick = onOpenTransfers,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Active Uploads & Transfers (${activeTransfers.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "View All",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    activeTransfers.take(3).forEach { item ->
+                        val isUp = isUploadKind(item.kind)
+                        val accent = if (isUp) AriaUploadGreen else AriaDownloadCyan
+                        val pillBg = if (isUp) AriaUploadTint else AriaDownloadTint
+                        val pct = (item.progressFraction * 100f).roundToInt()
+                        val speed = if (item.speedBytesPerSec > 0) " • ${formatBytes(item.speedBytesPerSec)}/s" else ""
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    color = pillBg,
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(
+                                        text = transferKindLabel(item.kind),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accent,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Text(
+                                    text = item.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "$pct%$speed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { item.progressFraction },
+                                color = accent,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    if (activeTransfers.size > 3) {
+                        Text(
+                            text = "+${activeTransfers.size - 3} more in Transfers tab",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

@@ -42,6 +42,8 @@ enum class TransferKind {
     ARIA2,
     FALLBACK_PULL,
     PUSH_UPLOAD,
+    OFFER_SEND,
+    INCOMING_PUSH,
 }
 
 data class TransferItem(
@@ -54,6 +56,7 @@ data class TransferItem(
     val speedBytesPerSec: Long,
     val connections: Int,
     val errorMessage: String = "",
+    val statusLabel: String = "",
 ) {
     val progressFraction: Float
         get() = if (totalBytes <= 0L) 0f else (completedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)

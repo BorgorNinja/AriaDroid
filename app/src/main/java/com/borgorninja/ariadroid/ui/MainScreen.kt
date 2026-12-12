@@ -9,6 +9,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +36,7 @@ import com.borgorninja.ariadroid.service.AriaDroidCoordinator
 fun MainScreen(coordinator: AriaDroidCoordinator) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val status by coordinator.statusText.collectAsState()
+    val activeCount by coordinator.activeTransferCount.collectAsState()
 
     val tabs = listOf(
         "Share" to Icons.Default.Share,
@@ -70,7 +73,15 @@ fun MainScreen(coordinator: AriaDroidCoordinator) {
                     NavigationBarItem(
                         selected = selectedTab == idx,
                         onClick = { selectedTab = idx },
-                        icon = { Icon(icon, contentDescription = label) },
+                        icon = {
+                            if (idx == 1 && activeCount > 0) {
+                                BadgedBox(badge = { Badge { Text(activeCount.toString()) } }) {
+                                    Icon(icon, contentDescription = label)
+                                }
+                            } else {
+                                Icon(icon, contentDescription = label)
+                            }
+                        },
                         label = { Text(label) },
                     )
                 }
@@ -84,7 +95,7 @@ fun MainScreen(coordinator: AriaDroidCoordinator) {
             color = MaterialTheme.colorScheme.background,
         ) {
             when (selectedTab) {
-                0 -> SendReceiveScreen(coordinator)
+                0 -> SendReceiveScreen(coordinator, onOpenTransfers = { selectedTab = 1 })
                 1 -> TransfersScreen(coordinator)
                 2 -> QrScanPairScreen(
                     coordinator = coordinator,

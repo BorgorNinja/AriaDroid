@@ -22,9 +22,12 @@ import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ByteRange(val start: Long, val end: Long) {
     val length: Long get() = end - start + 1
@@ -177,6 +180,12 @@ data class StagedTransfer(
     val sources: List<StagedSource>,
 )
 
+private class StagedFileState(
+    val servedBytes: AtomicLong = AtomicLong(0L),
+    val activeConns: AtomicInteger = AtomicInteger(0),
+    val lastNotifyMs: AtomicLong = AtomicLong(0L),
+)
+
 private data class UploadSession(
     val uploadId: String,
     val filename: String,
@@ -186,7 +195,9 @@ private data class UploadSession(
     val expectedSha256: String,
     val tempFile: File,
     val receivedChunks: MutableSet<Int> = ConcurrentHashMap.newKeySet(),
-    val lock: Any = Any(),
+    val chunkBytes: ConcurrentHashMap<Int, Long> = ConcurrentHashMap(),
+    val receivedBytes: AtomicLong = AtomicLong(0L),
+    val lastNotifyMs: AtomicLong = AtomicLong(0L),
 )
 
 class LocalTransferServer(
@@ -198,8 +209,11 @@ class LocalTransferServer(
     @Volatile var requireOfferToken: Boolean = false,
     private val onOffer: (suspend (OfferManifest) -> Boolean)? = null,
     private val onUploadComplete: (suspend (File, String, Long) -> Unit)? = null,
+    private val onServeProgress: ((transferId: String, fileIndex: Int, name: String, sentBytes: Long, totalBytes: Long, activeConns: Int, done: Boolean) -> Unit)? = null,
+    private val onIncomingUploadProgress: ((uploadId: String, filename: String, receivedBytes: Long, totalBytes: Long, done: Boolean) -> Unit)? = null,
 ) {
     private val stagedTransfers = ConcurrentHashMap<String, StagedTransfer>()
+    private val serveStates = ConcurrentHashMap<String, StagedFileState>()
     private val uploads = ConcurrentHashMap<String, UploadSession>()
 
     private var serverSocket: ServerSocket? = null
@@ -246,7 +260,10 @@ class LocalTransferServer(
     private suspend fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 60_000
-            val input = BufferedInputStream(sock.getInputStream())
+            runCatching { sock.tcpNoDelay = true }
+            runCatching { sock.sendBufferSize = 2 * 1024 * 1024 }
+            runCatching { sock.receiveBufferSize = 2 * 1024 * 1024 }
+            val input = BufferedInputStream(sock.getInputStream(), 256 * 1024)
             val output = sock.getOutputStream()
 
             val requestLine = readLineAscii(input) ?: return
@@ -267,9 +284,19 @@ class LocalTransferServer(
                 }
             }
 
-            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-            val bodyBytes = if (contentLength > 0) readExactly(input, contentLength) else ByteArray(0)
+            val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
             val remoteIp = sock.inetAddress.hostAddress ?: ""
+
+            if (method == "PUT" && rawPath.startsWith("/api/v1/upload/")) {
+                if (!isAuthorized(headers)) {
+                    sendJson(output, 401, "Unauthorized", JSONObject().put("error", "invalid or missing X-Aria-Token"))
+                    return
+                }
+                handleUploadChunk(rawPath, headers, input, contentLength, output)
+                return
+            }
+
+            val bodyBytes = if (contentLength > 0L) readExactly(input, contentLength.coerceAtMost(4 * 1024 * 1024L).toInt()) else ByteArray(0)
 
             when {
                 method == "GET" && rawPath == "/api/v1/info" -> {
@@ -305,14 +332,6 @@ class LocalTransferServer(
                         return
                     }
                     handleUploadInit(bodyBytes, output)
-                }
-
-                method == "PUT" && rawPath.startsWith("/api/v1/upload/") -> {
-                    if (!isAuthorized(headers)) {
-                        sendJson(output, 401, "Unauthorized", JSONObject().put("error", "invalid or missing X-Aria-Token"))
-                        return
-                    }
-                    handleUploadChunk(rawPath, headers, bodyBytes, output)
                 }
 
                 method == "POST" && rawPath.startsWith("/api/v1/upload/") && rawPath.endsWith("/complete") -> {
@@ -403,6 +422,7 @@ class LocalTransferServer(
         val source = staged.sources[idx]
         val fileSize = source.size
         val rangeHeader = headers["range"]
+        val state = serveStates.computeIfAbsent("$tid:$idx") { StagedFileState() }
 
         if (rangeHeader != null) {
             val range = try {
@@ -431,7 +451,7 @@ class LocalTransferServer(
             }
             output.write(hdr.toByteArray(Charsets.US_ASCII))
             if (method == "GET") {
-                source.streamSlice(range.start, range.length, output)
+                streamTrackedSlice(tid, idx, source, range.start, range.length, fileSize, state, output)
             }
             output.flush()
             return
@@ -447,9 +467,67 @@ class LocalTransferServer(
         }
         output.write(hdr.toByteArray(Charsets.US_ASCII))
         if (method == "GET" && fileSize > 0L) {
-            source.streamSlice(0L, fileSize, output)
+            streamTrackedSlice(tid, idx, source, 0L, fileSize, fileSize, state, output)
         }
         output.flush()
+    }
+
+    private fun streamTrackedSlice(
+        transferId: String,
+        fileIndex: Int,
+        source: StagedSource,
+        start: Long,
+        length: Long,
+        fileSize: Long,
+        state: StagedFileState,
+        output: OutputStream,
+    ) {
+        state.activeConns.incrementAndGet()
+        notifyServeProgress(transferId, fileIndex, source.name, fileSize, state, done = false, force = true)
+        val trackedOut = object : OutputStream() {
+            override fun write(b: Int) {
+                output.write(b)
+                state.servedBytes.incrementAndGet()
+                notifyServeProgress(transferId, fileIndex, source.name, fileSize, state, done = false, force = false)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                output.write(b, off, len)
+                if (len > 0) {
+                    state.servedBytes.addAndGet(len.toLong())
+                    notifyServeProgress(transferId, fileIndex, source.name, fileSize, state, done = false, force = false)
+                }
+            }
+
+            override fun flush() {
+                output.flush()
+            }
+        }
+        try {
+            source.streamSlice(start, length, trackedOut)
+        } finally {
+            val conns = state.activeConns.decrementAndGet().coerceAtLeast(0)
+            val isDone = conns == 0 && state.servedBytes.get() >= fileSize
+            notifyServeProgress(transferId, fileIndex, source.name, fileSize, state, done = isDone, force = true)
+        }
+    }
+
+    private fun notifyServeProgress(
+        transferId: String,
+        fileIndex: Int,
+        name: String,
+        fileSize: Long,
+        state: StagedFileState,
+        done: Boolean,
+        force: Boolean,
+    ) {
+        val cb = onServeProgress ?: return
+        val sent = if (fileSize > 0L) state.servedBytes.get().coerceAtMost(fileSize) else state.servedBytes.get()
+        val nowMs = System.currentTimeMillis()
+        val prevMs = state.lastNotifyMs.get()
+        if (force || sent >= fileSize || (nowMs - prevMs >= 150L && state.lastNotifyMs.compareAndSet(prevMs, nowMs))) {
+            cb.invoke(transferId, fileIndex, name, sent, fileSize, state.activeConns.get(), done)
+        }
     }
 
     private fun handleUploadInit(bodyBytes: ByteArray, output: OutputStream) {
@@ -477,7 +555,7 @@ class LocalTransferServer(
             raf.setLength(totalSize)
         }
 
-        uploads[uploadId] = UploadSession(
+        val session = UploadSession(
             uploadId = uploadId,
             filename = filename,
             totalSize = totalSize,
@@ -486,6 +564,8 @@ class LocalTransferServer(
             expectedSha256 = expectedSha,
             tempFile = tempFile,
         )
+        uploads[uploadId] = session
+        notifyUploadProgress(session, 0L, done = false, force = true)
         sendJson(
             output,
             200,
@@ -494,10 +574,27 @@ class LocalTransferServer(
         )
     }
 
+    private fun notifyUploadProgress(
+        session: UploadSession,
+        receivedBytes: Long,
+        done: Boolean,
+        force: Boolean,
+        filenameOverride: String? = null,
+    ) {
+        val cb = onIncomingUploadProgress ?: return
+        val clamped = if (session.totalSize > 0L) receivedBytes.coerceAtMost(session.totalSize) else receivedBytes
+        val nowMs = System.currentTimeMillis()
+        val prevMs = session.lastNotifyMs.get()
+        if (force || clamped >= session.totalSize || (nowMs - prevMs >= 150L && session.lastNotifyMs.compareAndSet(prevMs, nowMs))) {
+            cb.invoke(session.uploadId, filenameOverride ?: session.filename, clamped, session.totalSize, done)
+        }
+    }
+
     private fun handleUploadChunk(
         rawPath: String,
         headers: Map<String, String>,
-        bodyBytes: ByteArray,
+        input: InputStream,
+        contentLength: Long,
         output: OutputStream,
     ) {
         // /api/v1/upload/<id>/chunk/<index>
@@ -519,18 +616,46 @@ class LocalTransferServer(
         }
 
         val offset = headers["x-chunk-offset"]?.toLongOrNull() ?: (index.toLong() * session.chunkSize)
-        if (offset < 0L || offset + bodyBytes.size > session.totalSize) {
+        if (contentLength < 0L || offset < 0L || offset + contentLength > session.totalSize) {
             sendJson(output, 400, "Bad Request", JSONObject().put("error", "chunk bounds exceed total_size"))
             return
         }
 
-        synchronized(session.lock) {
-            RandomAccessFile(session.tempFile, "rw").use { raf ->
-                raf.seek(offset)
-                raf.write(bodyBytes)
+        val buf = ByteArray(256 * 1024)
+        var remaining = contentLength
+        var writePos = offset
+        var writtenInAttempt = 0L
+        RandomAccessFile(session.tempFile, "rw").use { raf ->
+            val channel = raf.channel
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) {
+                    sendJson(output, 400, "Bad Request", JSONObject().put("error", "unexpected EOF in chunk body"))
+                    return
+                }
+                val bb = ByteBuffer.wrap(buf, 0, n)
+                while (bb.hasRemaining()) {
+                    writePos += channel.write(bb, writePos)
+                }
+                remaining -= n
+                writtenInAttempt += n
+                val totalNow = session.receivedBytes.addAndGet(n.toLong())
+                notifyUploadProgress(session, totalNow, done = false, force = false)
             }
-            session.receivedChunks.add(index)
         }
+        val prevForChunk = session.chunkBytes.put(index, writtenInAttempt)
+        if (prevForChunk != null) {
+            session.receivedBytes.addAndGet(-prevForChunk)
+        }
+        session.receivedChunks.add(index)
+        val totalNow = session.receivedBytes.get()
+        notifyUploadProgress(
+            session,
+            totalNow,
+            done = false,
+            force = (session.receivedChunks.size == session.totalChunks),
+        )
 
         sendJson(
             output,
@@ -585,6 +710,7 @@ class LocalTransferServer(
             session.tempFile.delete()
         }
         uploads.remove(uploadId)
+        notifyUploadProgress(session, actualSize, done = true, force = true, filenameOverride = dest.name)
         onUploadComplete?.invoke(dest, actualSha, actualSize)
 
         sendJson(

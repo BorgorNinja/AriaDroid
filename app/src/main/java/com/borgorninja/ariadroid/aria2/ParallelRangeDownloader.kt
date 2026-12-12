@@ -94,6 +94,16 @@ class ParallelRangeDownloader(
         publish()
     }
 
+    fun clearCompleted() {
+        val doneIds = tasks.entries
+            .filter { it.value.state == TransferState.COMPLETE || it.value.state == TransferState.ERROR }
+            .map { it.key }
+        doneIds.forEach { tasks.remove(it) }
+        if (doneIds.isNotEmpty()) {
+            publish()
+        }
+    }
+
     private suspend fun downloadFile(
         id: String,
         url: String,
@@ -132,6 +142,7 @@ class ParallelRangeDownloader(
 
         val sliceSize = ceil(totalLength.toDouble() / splits).toLong().coerceAtLeast(1L)
         val completed = AtomicLong(0L)
+        val lastPublishMs = AtomicLong(0L)
         val startNs = System.nanoTime()
 
         coroutineScope {
@@ -160,16 +171,15 @@ class ParallelRangeDownloader(
                         body.byteStream().use { input ->
                             RandomAccessFile(outFile, "rw").use { raf ->
                                 raf.seek(start)
-                                val buf = ByteArray(64 * 1024)
-                                var lastPublish = 0L
+                                val buf = ByteArray(512 * 1024)
                                 while (true) {
                                     val read = input.read(buf)
                                     if (read <= 0) break
                                     raf.write(buf, 0, read)
                                     val done = completed.addAndGet(read.toLong())
                                     val nowMs = System.currentTimeMillis()
-                                    if (nowMs - lastPublish >= 300L) {
-                                        lastPublish = nowMs
+                                    val prevMs = lastPublishMs.get()
+                                    if (nowMs - prevMs >= 200L && lastPublishMs.compareAndSet(prevMs, nowMs)) {
                                         val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.1)
                                         val speed = (done / elapsedSec).toLong()
                                         tasks[id]?.let { cur ->
@@ -206,19 +216,32 @@ class ParallelRangeDownloader(
             publish()
 
             var done = 0L
+            var lastPublishMs = 0L
+            val startNs = System.nanoTime()
             outFile.outputStream().use { out ->
                 body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(512 * 1024)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         done += n
-                        tasks[id] = tasks[id]!!.copy(completedBytes = done)
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastPublishMs >= 200L) {
+                            lastPublishMs = nowMs
+                            val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.1)
+                            val speed = (done / elapsedSec).toLong()
+                            tasks[id]?.let { cur ->
+                                tasks[id] = cur.copy(completedBytes = done, speedBytesPerSec = speed)
+                                publish()
+                            }
+                        }
                     }
                 }
             }
-            tasks[id] = tasks[id]!!.copy(totalBytes = done, completedBytes = done)
+            tasks[id]?.let { cur ->
+                tasks[id] = cur.copy(totalBytes = if (total > 0L) total else done, completedBytes = done)
+            }
         }
     }
 

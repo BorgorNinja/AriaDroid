@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -126,32 +127,62 @@ class HttpRangeParserTest {
 
         val token = "0123456789abcdef0123456789abcdef"
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val serveEvents = java.util.Collections.synchronizedList(mutableListOf<Triple<Long, Long, Boolean>>())
+        val uploadEvents = java.util.Collections.synchronizedList(mutableListOf<Triple<Long, Long, Boolean>>())
         val server = LocalTransferServer(
             deviceId = "droid-stream",
             deviceName = "StreamDroid",
             downloadDir = downloadDir,
             token = token,
             requestedPort = 0,
+            onServeProgress = { _, _, _, sent, total, _, done ->
+                serveEvents.add(Triple(sent, total, done))
+            },
+            onIncomingUploadProgress = { _, _, recvd, total, done ->
+                uploadEvents.add(Triple(recvd, total, done))
+            },
         )
         val source = FileStagedSource(srcFile)
+        val staged = server.stageSources(listOf(source), transferId = "txstream")
         val port = server.start(scope, bindHost = "127.0.0.1")
 
         try {
             val client = OkHttpClient()
+            val getReq = Request.Builder()
+                .url("http://127.0.0.1:$port/files/${staged.transferId}/0")
+                .addHeader("X-Aria-Token", token)
+                .get()
+                .build()
+            client.newCall(getReq).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val fullBytes = resp.body!!.bytes()
+                assertEquals(raw.size, fullBytes.size)
+            }
+            assertTrue(serveEvents.isNotEmpty())
+            assertEquals(Triple(raw.size.toLong(), raw.size.toLong(), true), serveEvents.last())
+
             val uploader = ChunkUploader(
                 parallelChunks = 4,
                 maxChunkBytes = 64 * 1024L,
                 client = client,
             )
+            val uploaderProgress = java.util.Collections.synchronizedList(mutableListOf<Pair<Long, Long>>())
             val completed = uploader.uploadSource(
                 source = source,
                 baseUrl = "http://127.0.0.1:$port",
                 token = token,
                 chunks = 4,
+                onProgress = { sent, total ->
+                    uploaderProgress.add(sent to total)
+                },
             )
             assertEquals("completed", completed.getString("status"))
             assertEquals(raw.size.toLong(), completed.getLong("size"))
             assertEquals(expectedSha, completed.getString("sha256"))
+            assertTrue(uploaderProgress.isNotEmpty())
+            assertEquals(raw.size.toLong() to raw.size.toLong(), uploaderProgress.last())
+            assertTrue(uploadEvents.isNotEmpty())
+            assertEquals(Triple(raw.size.toLong(), raw.size.toLong(), true), uploadEvents.last())
         } finally {
             server.stop()
             scope.cancel()

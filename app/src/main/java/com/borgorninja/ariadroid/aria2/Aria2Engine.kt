@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -95,9 +96,15 @@ class Aria2Engine(
         .build()
 
     private val rpcUrl = "http://127.0.0.1:$rpcPort/jsonrpc"
-    private val fallback = ParallelRangeDownloader(client)
+    private val fallbackClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .build()
+    private val fallback = ParallelRangeDownloader(fallbackClient)
 
     private var process: Process? = null
+    private var drainThread: Thread? = null
     private var useNativeAria2 = false
 
     private val _tasks = MutableStateFlow<List<TransferItem>>(emptyList())
@@ -128,12 +135,33 @@ class Aria2Engine(
             "--split=$splits",
             "--file-allocation=none",
             "--auto-file-renaming=true",
+            "--disk-cache=64M",
+            "--socket-recv-buffer-size=2M",
+            "--stream-piece-selector=inorder",
+            "--enable-http-keep-alive=true",
+            "--http-accept-gzip=false",
+            "--summary-interval=0",
+            "--max-concurrent-downloads=5",
             "--quiet=true",
         )
         return@withContext try {
-            process = ProcessBuilder(cmd)
+            val proc = ProcessBuilder(cmd)
                 .redirectErrorStream(true)
                 .start()
+            process = proc
+            drainThread = Thread({
+                runCatching {
+                    proc.inputStream.use { input ->
+                        val buf = ByteArray(4096)
+                        while (input.read(buf) != -1) {
+                            // Drain output pipe so aria2c never blocks on stdout/stderr
+                        }
+                    }
+                }
+            }, "aria2-stdout-drain").apply {
+                isDaemon = true
+                start()
+            }
             repeat(20) {
                 if (process?.isAlive != true) {
                     useNativeAria2 = false
@@ -164,7 +192,19 @@ class Aria2Engine(
         }
         process?.destroy()
         process = null
+        drainThread?.interrupt()
+        drainThread = null
         useNativeAria2 = false
+    }
+
+    suspend fun clearCompleted() {
+        fallback.clearCompleted()
+        withContext(Dispatchers.IO) {
+            if (isNativeAria2Active) {
+                runCatching { callRpc("aria2.purgeDownloadResult") }
+            }
+        }
+        refreshTasks()
     }
 
     suspend fun addUri(

@@ -5,6 +5,12 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
+val AriaUploadGreen = Color(0xFF10B981)
+val AriaUploadTint = Color(0xFF064E3B)
+val AriaDownloadCyan = Color(0xFF38BDF8)
+val AriaDownloadTint = Color(0xFF0C4A6E)
+val AriaWarningAmber = Color(0xFFFBBF24)
+
 private val AriaDarkColors = darkColorScheme(
     primary = Color(0xFF38BDF8),
     onPrimary = Color(0xFF082032),

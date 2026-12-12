@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -16,7 +17,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -24,8 +27,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.borgorninja.ariadroid.model.TransferItem
 import com.borgorninja.ariadroid.model.TransferKind
@@ -90,11 +95,42 @@ fun TransfersScreen(coordinator: AriaDroidCoordinator) {
             }
         }
 
-        Text(
-            text = "Queue (${transfers.size})",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Queue (${transfers.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                val engineName = if (coordinator.aria2Engine.isNativeAria2Active) "aria2c" else "fallback"
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(4.dp),
+                ) {
+                    Text(
+                        text = engineName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            val hasCompleted = transfers.any {
+                it.state == TransferState.COMPLETE || it.state == TransferState.ERROR
+            }
+            if (hasCompleted) {
+                TextButton(onClick = { coordinator.clearCompleted() }) {
+                    Text("Clear Completed")
+                }
+            }
+        }
 
         if (transfers.isEmpty()) {
             Text(
@@ -127,32 +163,65 @@ private fun TransferCard(
     onResume: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val isUpload = isUploadKind(item.kind)
+    val accentColor = when (item.state) {
+        TransferState.COMPLETE -> AriaUploadGreen
+        TransferState.ERROR -> MaterialTheme.colorScheme.error
+        TransferState.WAITING -> AriaWarningAmber
+        else -> if (isUpload) AriaUploadGreen else AriaDownloadCyan
+    }
+    val pillBg = if (isUpload) AriaUploadTint else AriaDownloadTint
+    val pillText = if (isUpload) AriaUploadGreen else AriaDownloadCyan
+    val statusText = item.statusLabel.ifEmpty { item.state.name }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    color = pillBg,
+                    shape = RoundedCornerShape(4.dp),
+                ) {
+                    Text(
+                        text = transferKindLabel(item.kind),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = pillText,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
                 Text(
                     text = item.name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = item.state.name,
+                    text = statusText,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = accentColor,
                 )
             }
             LinearProgressIndicator(
                 progress = { item.progressFraction },
+                color = if (isUpload) AriaUploadGreen else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.fillMaxWidth(),
             )
             val pct = (item.progressFraction * 100f).roundToInt()
             val speed = if (item.speedBytesPerSec > 0) " • ${formatBytes(item.speedBytesPerSec)}/s" else ""
+            val eta = formatEta(item.totalBytes, item.completedBytes, item.speedBytesPerSec)
+            val etaPart = if (eta.isNotEmpty()) " • ETA $eta" else ""
             Text(
-                text = "$pct% (${formatBytes(item.completedBytes)} / ${formatBytes(item.totalBytes)})$speed • ${item.connections} chunks",
+                text = "$pct% (${formatBytes(item.completedBytes)} / ${formatBytes(item.totalBytes)})$speed$etaPart • ${item.connections} chunks",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -163,7 +232,11 @@ private fun TransferCard(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            if (item.kind != TransferKind.PUSH_UPLOAD) {
+            val canRemove = item.kind == TransferKind.ARIA2 ||
+                item.kind == TransferKind.FALLBACK_PULL ||
+                item.state == TransferState.COMPLETE ||
+                item.state == TransferState.ERROR
+            if (canRemove) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (item.kind == TransferKind.ARIA2 && item.state == TransferState.ACTIVE) {
                         OutlinedButton(onClick = onPause) { Text("Pause") }
@@ -178,7 +251,27 @@ private fun TransferCard(
     }
 }
 
-private fun formatBytes(bytes: Long): String {
+internal fun isUploadKind(kind: TransferKind): Boolean =
+    kind == TransferKind.PUSH_UPLOAD || kind == TransferKind.OFFER_SEND
+
+internal fun transferKindLabel(kind: TransferKind): String = when (kind) {
+    TransferKind.ARIA2, TransferKind.FALLBACK_PULL -> "DOWNLOAD"
+    TransferKind.PUSH_UPLOAD -> "UPLOAD"
+    TransferKind.OFFER_SEND -> "SENDING"
+    TransferKind.INCOMING_PUSH -> "RECEIVING"
+}
+
+internal fun formatEta(totalBytes: Long, completedBytes: Long, speedBytesPerSec: Long): String {
+    if (speedBytesPerSec <= 0L || totalBytes <= 0L || completedBytes >= totalBytes) return ""
+    val secs = ((totalBytes - completedBytes) / speedBytesPerSec).coerceAtLeast(0L)
+    return when {
+        secs < 60L -> "${secs}s"
+        secs < 3600L -> "${secs / 60L}m %02ds".format(secs % 60L)
+        else -> "${secs / 3600L}h %02dm".format((secs % 3600L) / 60L)
+    }
+}
+
+internal fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
     var valNum = bytes.toDouble()
