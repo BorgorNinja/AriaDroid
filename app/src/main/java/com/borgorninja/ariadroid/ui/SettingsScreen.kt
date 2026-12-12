@@ -6,13 +6,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.borgorninja.ariadroid.service.AriaDroidCoordinator
+import com.borgorninja.ariadroid.update.UpdateState
 import kotlin.math.roundToInt
 
 @Composable
@@ -31,10 +38,13 @@ fun SettingsScreen(coordinator: AriaDroidCoordinator) {
     var chunks by remember { mutableFloatStateOf(cur.normalizedChunks().toFloat()) }
     var allowLanOffers by remember { mutableStateOf(cur.allowLanOffers) }
     var savedMsg by remember { mutableStateOf("") }
+    val updateState by coordinator.updateState.collectAsState()
+    val installApk = rememberApkInstaller()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -100,6 +110,104 @@ fun SettingsScreen(coordinator: AriaDroidCoordinator) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
             )
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+        Text(
+            text = "App Updates",
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Text(
+            text = "Current version: v${coordinator.currentVersionName}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        when (val st = updateState) {
+            UpdateState.Idle -> Unit
+            UpdateState.Checking -> {
+                Text(
+                    text = "Checking GitHub Releases...",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            UpdateState.UpToDate -> {
+                Text(
+                    text = "You are on the latest version.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            is UpdateState.UpdateAvailable -> {
+                Text(
+                    text = "Update available: v${st.release.versionName}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (st.release.releaseNotes.isNotBlank()) {
+                    Text(
+                        text = st.release.releaseNotes.trim(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Button(
+                    onClick = { coordinator.downloadLatestUpdate() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Download v${st.release.versionName}")
+                }
+            }
+            is UpdateState.Downloading -> {
+                val mbDone = st.downloadedBytes / (1024f * 1024f)
+                val mbTotal = st.totalBytes / (1024f * 1024f)
+                Text(
+                    text = if (st.totalBytes > 0L) {
+                        "Downloading v${st.release.versionName}: %.1f / %.1f MB".format(mbDone, mbTotal)
+                    } else {
+                        "Downloading v${st.release.versionName}: %.1f MB".format(mbDone)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (st.totalBytes > 0L) {
+                    val progress = (st.downloadedBytes.toFloat() / st.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+            is UpdateState.ReadyToInstall -> {
+                Text(
+                    text = "v${st.release.versionName} downloaded and ready to install.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Button(
+                    onClick = { installApk(st.apkFile) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Install v${st.release.versionName}")
+                }
+            }
+            is UpdateState.Error -> {
+                Text(
+                    text = st.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = { coordinator.checkForUpdates(silent = false) },
+            enabled = updateState !is UpdateState.Checking && updateState !is UpdateState.Downloading,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Check for Updates")
         }
     }
 }

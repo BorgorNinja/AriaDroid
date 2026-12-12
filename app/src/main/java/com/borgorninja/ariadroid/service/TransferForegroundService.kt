@@ -13,6 +13,7 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.borgorninja.ariadroid.BuildConfig
 import com.borgorninja.ariadroid.MainActivity
 import com.borgorninja.ariadroid.aria2.Aria2Engine
 import com.borgorninja.ariadroid.discovery.LanDiscoveryManager
@@ -28,6 +29,8 @@ import com.borgorninja.ariadroid.server.ContentUriStagedSource
 import com.borgorninja.ariadroid.server.LocalTransferServer
 import com.borgorninja.ariadroid.server.StagedSource
 import com.borgorninja.ariadroid.transfer.ChunkUploader
+import com.borgorninja.ariadroid.update.AppUpdater
+import com.borgorninja.ariadroid.update.UpdateState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -150,6 +153,10 @@ class AriaDroidCoordinator(private val context: Context) {
     private val _statusText = MutableStateFlow("Starting...")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+    private val appUpdater = AppUpdater(httpClient)
+    val updateState: StateFlow<UpdateState> = appUpdater.state
+    val currentVersionName: String = BuildConfig.VERSION_NAME
+
     private var started = false
     private var pollJob: Job? = null
 
@@ -179,6 +186,20 @@ class AriaDroidCoordinator(private val context: Context) {
                 aria2Engine.refreshTasks()
                 delay(500)
             }
+        }
+        checkForUpdates(silent = true)
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        scope.launch {
+            appUpdater.checkForUpdate(currentVersionName, silent = silent)
+        }
+    }
+
+    fun downloadLatestUpdate() {
+        val release = (updateState.value as? UpdateState.UpdateAvailable)?.release ?: return
+        scope.launch {
+            appUpdater.downloadUpdate(context, release)
         }
     }
 

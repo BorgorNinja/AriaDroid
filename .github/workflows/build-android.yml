@@ -53,6 +53,29 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Configure release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > /tmp/ariadroid-release.keystore
+            chmod 600 /tmp/ariadroid-release.keystore
+            echo "KEYSTORE_PATH=/tmp/ariadroid-release.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Release keystore configured."
+          else
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "Release signing secrets are required for tag builds"
+              exit 1
+            fi
+            echo "Signing secrets not set; release build will fall back to debug keystore."
+          fi
+
       - name: Run unit tests & build APKs
         run: |
           set -o pipefail
@@ -83,7 +106,7 @@ jobs:
             echo "apksigner not found under $SDK_ROOT/build-tools"
             exit 1
           fi
-          "$APKSIGNER" verify out/AriaDroid-release.apk
+          "$APKSIGNER" verify --print-certs out/AriaDroid-release.apk
           unzip -l out/AriaDroid-release.apk | grep lib/arm64-v8a/libaria2c.so
 
       - name: Upload build log on failure
