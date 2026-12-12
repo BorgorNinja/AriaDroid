@@ -184,17 +184,26 @@ class Aria2Engine(
     }
 
     suspend fun stop() = withContext(Dispatchers.IO) {
+        val proc = process
         if (isNativeAria2Active) {
             try {
                 callRpc("aria2.shutdown")
             } catch (_: Exception) {
             }
         }
-        process?.destroy()
         process = null
+        if (proc != null) {
+            runCatching {
+                proc.destroy()
+                if (!proc.waitFor(500, TimeUnit.MILLISECONDS) && proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
         drainThread?.interrupt()
         drainThread = null
         useNativeAria2 = false
+        _tasks.value = emptyList()
     }
 
     suspend fun clearCompleted() {

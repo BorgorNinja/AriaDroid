@@ -13,6 +13,7 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.borgorninja.ariadroid.AriaDroidApp
 import com.borgorninja.ariadroid.BuildConfig
 import com.borgorninja.ariadroid.MainActivity
 import com.borgorninja.ariadroid.aria2.Aria2Engine
@@ -37,8 +38,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
@@ -96,7 +100,8 @@ private class SpeedTracker {
 
 class AriaDroidCoordinator(private val context: Context) {
     private val prefs = context.getSharedPreferences("ariadroid_prefs", Context.MODE_PRIVATE)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope: CoroutineScope = newScope()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -153,6 +158,9 @@ class AriaDroidCoordinator(private val context: Context) {
     private val _statusText = MutableStateFlow("Starting...")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+    private val _shutdownEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val shutdownEvents: SharedFlow<Unit> = _shutdownEvents.asSharedFlow()
+
     private val appUpdater = AppUpdater(httpClient)
     val updateState: StateFlow<UpdateState> = appUpdater.state
     val currentVersionName: String = BuildConfig.VERSION_NAME
@@ -163,6 +171,9 @@ class AriaDroidCoordinator(private val context: Context) {
     fun startAll() {
         if (started) return
         started = true
+        if (!scope.isActive) {
+            scope = newScope()
+        }
         scope.launch {
             val port = localServer.start(scope)
             discoveryManager.httpPort = port
@@ -209,8 +220,13 @@ class AriaDroidCoordinator(private val context: Context) {
         pollJob = null
         discoveryManager.stop()
         localServer.stop()
-        scope.launch { aria2Engine.stop() }
         scope.cancel()
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { aria2Engine.stop() }
+        }
+        _activeTransferCount.value = 0
+        _statusText.value = "Stopped"
+        _shutdownEvents.tryEmit(Unit)
     }
 
     fun updateSettings(newSettings: AppSettings) {
@@ -601,6 +617,10 @@ class TransferForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_EXIT) {
+            handleExit()
+            return START_NOT_STICKY
+        }
         acquireLocks()
         ensureNotificationChannel()
         val openApp = PendingIntent.getActivity(
@@ -609,18 +629,40 @@ class TransferForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val exitIntent = Intent(this, TransferForegroundService::class.java).setAction(ACTION_EXIT)
+        val exitPendingIntent = PendingIntent.getService(
+            this,
+            EXIT_REQUEST_CODE,
+            exitIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AriaDroid Transfer Service")
             .setContentText("LAN server & multi-chunk engine active")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Exit", exitPendingIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun handleExit() {
+        releaseLocks()
+        (application as? AriaDroidApp)?.coordinator?.stopAll()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        stopSelf()
+    }
+
+    private fun releaseLocks() {
         runCatching {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         }
@@ -629,7 +671,6 @@ class TransferForegroundService : Service() {
         }
         wifiLock = null
         wakeLock = null
-        super.onDestroy()
     }
 
     private fun acquireLocks() {
@@ -676,10 +717,17 @@ class TransferForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "ariadroid_transfers"
         private const val NOTIFICATION_ID = 53318
+        const val ACTION_EXIT = "com.borgorninja.ariadroid.action.EXIT"
+        private const val EXIT_REQUEST_CODE = 53319
 
         fun start(context: Context) {
             val intent = Intent(context, TransferForegroundService::class.java)
             context.startForegroundService(intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, TransferForegroundService::class.java).setAction(ACTION_EXIT)
+            runCatching { context.startService(intent) }
         }
     }
 }

@@ -8,9 +8,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.borgorninja.ariadroid.service.TransferForegroundService
 import com.borgorninja.ariadroid.ui.AriaDroidTheme
 import com.borgorninja.ariadroid.ui.MainScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val notifLauncher = registerForActivityResult(
@@ -31,6 +33,12 @@ class MainActivity : ComponentActivity() {
         val app = application as AriaDroidApp
         TransferForegroundService.start(this)
         app.coordinator.startAll()
+
+        lifecycleScope.launch {
+            app.coordinator.shutdownEvents.collect {
+                finishAndRemoveTask()
+            }
+        }
 
         setContent {
             AriaDroidTheme {

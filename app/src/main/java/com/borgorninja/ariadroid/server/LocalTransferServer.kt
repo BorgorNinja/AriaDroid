@@ -19,7 +19,7 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -231,7 +231,10 @@ class LocalTransferServer(
     fun start(scope: CoroutineScope, bindHost: String = "0.0.0.0"): Int {
         if (serverSocket != null) return boundPort
         downloadDir.mkdirs()
-        val ss = ServerSocket(requestedPort, 64, InetAddress.getByName(bindHost))
+        val ss = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(bindHost, requestedPort), 64)
+        }
         serverSocket = ss
         boundPort = ss.localPort
 
