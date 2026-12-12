@@ -8,12 +8,14 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
@@ -30,12 +32,19 @@ data class ChunkPlan(
 )
 
 object ChunkPlanner {
-    fun buildPlan(fileSize: Long, parallelChunks: Int = 8): ChunkPlan {
+    const val DEFAULT_MAX_CHUNK_BYTES = 8L * 1024L * 1024L
+
+    fun buildPlan(
+        fileSize: Long,
+        parallelChunks: Int = 8,
+        maxChunkBytes: Long = DEFAULT_MAX_CHUNK_BYTES,
+    ): ChunkPlan {
         val n = parallelChunks.coerceIn(1, 16)
         if (fileSize <= 0L) {
             return ChunkPlan(1L, listOf(ChunkSlice(0, 0L, 0)))
         }
-        val chunkSize = ceil(fileSize.toDouble() / n).toLong().coerceAtLeast(1L)
+        val cap = maxChunkBytes.coerceIn(1L, Int.MAX_VALUE.toLong())
+        val chunkSize = minOf(ceil(fileSize.toDouble() / n).toLong().coerceAtLeast(1L), cap)
         val slices = mutableListOf<ChunkSlice>()
         var offset = 0L
         var idx = 0
@@ -52,6 +61,7 @@ object ChunkPlanner {
 class ChunkUploader(
     private val parallelChunks: Int = 8,
     private val maxRetries: Int = 3,
+    private val maxChunkBytes: Long = ChunkPlanner.DEFAULT_MAX_CHUNK_BYTES,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -60,6 +70,20 @@ class ChunkUploader(
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val octetMedia = "application/octet-stream".toMediaType()
+
+    private fun streamingSliceBody(source: StagedSource, slice: ChunkSlice): RequestBody =
+        object : RequestBody() {
+            override fun contentType(): MediaType = octetMedia
+
+            override fun contentLength(): Long = slice.size.toLong()
+
+            override fun writeTo(sink: BufferedSink) {
+                if (slice.size > 0) {
+                    source.streamSlice(slice.offset, slice.size.toLong(), sink.outputStream())
+                    sink.flush()
+                }
+            }
+        }
 
     suspend fun uploadSource(
         source: StagedSource,
@@ -71,7 +95,7 @@ class ChunkUploader(
         val n = chunks.coerceIn(1, 16)
         val totalSize = source.size
         val sha256 = source.sha256
-        val plan = ChunkPlanner.buildPlan(totalSize, n)
+        val plan = ChunkPlanner.buildPlan(totalSize, n, maxChunkBytes)
         val base = baseUrl.trimEnd('/')
 
         val initPayload = JSONObject().apply {
@@ -99,12 +123,6 @@ class ChunkUploader(
         plan.slices.map { slice ->
             async(Dispatchers.IO) {
                 sem.withPermit {
-                    val buf = ByteArrayOutputStream(slice.size)
-                    if (slice.size > 0) {
-                        source.streamSlice(slice.offset, slice.size.toLong(), buf)
-                    }
-                    val bytes = buf.toByteArray()
-
                     var lastErr: Exception? = null
                     for (attempt in 0 until maxRetries) {
                         try {
@@ -112,7 +130,7 @@ class ChunkUploader(
                                 .url("$base/api/v1/upload/$uploadId/chunk/${slice.index}")
                                 .addHeader("X-Aria-Token", token)
                                 .addHeader("X-Chunk-Offset", slice.offset.toString())
-                                .put(bytes.toRequestBody(octetMedia))
+                                .put(streamingSliceBody(source, slice))
                                 .build()
                             client.newCall(putReq).execute().use { resp ->
                                 if (!resp.isSuccessful) {
@@ -130,7 +148,7 @@ class ChunkUploader(
                     }
                     if (lastErr != null) throw lastErr
 
-                    val cur = sent.addAndGet(bytes.size.toLong())
+                    val cur = sent.addAndGet(slice.size.toLong())
                     onProgress?.invoke(cur, totalSize)
                 }
             }

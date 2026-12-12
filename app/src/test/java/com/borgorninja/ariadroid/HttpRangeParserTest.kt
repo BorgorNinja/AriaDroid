@@ -4,6 +4,7 @@ import com.borgorninja.ariadroid.server.ByteRange
 import com.borgorninja.ariadroid.server.FileStagedSource
 import com.borgorninja.ariadroid.server.HttpRangeParser
 import com.borgorninja.ariadroid.server.LocalTransferServer
+import com.borgorninja.ariadroid.transfer.ChunkPlanner
 import com.borgorninja.ariadroid.transfer.ChunkUploader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +84,74 @@ class HttpRangeParserTest {
             assertEquals("completed", completed.getString("status"))
             assertEquals(expectedSha, completed.getString("sha256"))
             assertEquals(raw.size.toLong(), completed.getLong("size"))
+        } finally {
+            server.stop()
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun chunkPlannerCapsLargeFilesAndSplitsSmallFilesEvenly() {
+        val largeSize = 1_610_612_736L // 1.5 GiB
+        val largePlan = ChunkPlanner.buildPlan(largeSize, parallelChunks = 8)
+        assertEquals(ChunkPlanner.DEFAULT_MAX_CHUNK_BYTES, largePlan.chunkSize)
+        assertEquals(192, largePlan.slices.size)
+
+        var expectedOffset = 0L
+        largePlan.slices.forEachIndexed { idx, slice ->
+            assertEquals(idx, slice.index)
+            assertEquals(expectedOffset, slice.offset)
+            expectedOffset += slice.size
+        }
+        assertEquals(largeSize, expectedOffset)
+
+        val smallSize = 1_000_000L
+        val smallPlan = ChunkPlanner.buildPlan(smallSize, parallelChunks = 8)
+        assertEquals(125_000L, smallPlan.chunkSize)
+        assertEquals(8, smallPlan.slices.size)
+        assertEquals(smallSize, smallPlan.slices.sumOf { it.size.toLong() })
+    }
+
+    @Test
+    fun chunkUploaderStreamsMultiWaveCappedChunks() = runBlocking {
+        val tempDir = Files.createTempDirectory("ariadroid_stream_test").toFile()
+        val downloadDir = File(tempDir, "downloads")
+        val srcFile = File(tempDir, "large_payload.bin")
+        val raw = Random(99).nextBytes(400 * 1024 + 321)
+        srcFile.writeBytes(raw)
+        val expectedSha = MessageDigest.getInstance("SHA-256")
+            .digest(raw)
+            .joinToString("") { "%02x".format(it) }
+
+        val token = "0123456789abcdef0123456789abcdef"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = LocalTransferServer(
+            deviceId = "droid-stream",
+            deviceName = "StreamDroid",
+            downloadDir = downloadDir,
+            token = token,
+            requestedPort = 0,
+        )
+        val source = FileStagedSource(srcFile)
+        val port = server.start(scope, bindHost = "127.0.0.1")
+
+        try {
+            val client = OkHttpClient()
+            val uploader = ChunkUploader(
+                parallelChunks = 4,
+                maxChunkBytes = 64 * 1024L,
+                client = client,
+            )
+            val completed = uploader.uploadSource(
+                source = source,
+                baseUrl = "http://127.0.0.1:$port",
+                token = token,
+                chunks = 4,
+            )
+            assertEquals("completed", completed.getString("status"))
+            assertEquals(raw.size.toLong(), completed.getLong("size"))
+            assertEquals(expectedSha, completed.getString("sha256"))
         } finally {
             server.stop()
             scope.cancel()
