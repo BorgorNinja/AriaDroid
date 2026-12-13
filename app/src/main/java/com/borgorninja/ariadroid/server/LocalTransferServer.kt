@@ -1,5 +1,8 @@
 package com.borgorninja.ariadroid.server
 
+import android.util.Log
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import android.content.ContentResolver
 import android.net.Uri
 import com.borgorninja.ariadroid.model.OfferFileItem
@@ -243,7 +246,16 @@ class LocalTransferServer(
                 try {
                     val client = ss.accept()
                     launch(Dispatchers.IO) {
-                        handleClient(client)
+                        try {
+                            handleClient(client)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: IOException) {
+                            // Peer closed or reset the connection mid-transfer. Expected; keep the service running.
+                            Log.w("LocalTransferServer", "client connection ended: ${e.message}")
+                        } catch (e: Exception) {
+                            Log.e("LocalTransferServer", "client handler failed", e)
+                        }
                     }
                 } catch (_: Exception) {
                     if (ss.isClosed) break
