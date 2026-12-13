@@ -19,6 +19,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -26,9 +27,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.content.Intent
 import com.borgorninja.ariadroid.service.AriaDroidCoordinator
 import com.borgorninja.ariadroid.update.UpdateState
+import com.borgorninja.ariadroid.util.LogExporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
@@ -40,6 +47,9 @@ fun SettingsScreen(coordinator: AriaDroidCoordinator) {
     var savedMsg by remember { mutableStateOf("") }
     val updateState by coordinator.updateState.collectAsState()
     val installApk = rememberApkInstaller()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var logMsg by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -208,6 +218,42 @@ fun SettingsScreen(coordinator: AriaDroidCoordinator) {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Check for Updates")
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+        Text(
+            text = "Diagnostics",
+            style = MaterialTheme.typography.titleMedium,
+        )
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    logMsg = "Exporting logs..."
+                    runCatching {
+                        val file = withContext(Dispatchers.IO) { LogExporter.exportToFile(context) }
+                        context.startActivity(
+                            Intent.createChooser(
+                                LogExporter.shareIntent(context, file),
+                                "Export AriaDroid logs",
+                            )
+                        )
+                        logMsg = "Logs exported: ${file.name}"
+                    }.onFailure { err ->
+                        logMsg = "Log export failed: ${err.message}"
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Export Logs")
+        }
+        if (logMsg.isNotEmpty()) {
+            Text(
+                text = logMsg,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
